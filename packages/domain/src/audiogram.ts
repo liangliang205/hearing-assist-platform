@@ -12,6 +12,7 @@
  */
 
 import { OCTAVE_FREQUENCIES, PTA_FREQUENCIES } from './frequencies';
+import type { GainComfortPreset } from './schemes';
 
 /**
  * 标准测听频点（保留导出以兼容旧引用）。
@@ -130,7 +131,14 @@ export interface CompensationConfig {
   generatedAt: string;
   ears: Record<Ear, EarCompensation | null>;
   overallGrade: { key: GradeKey; label: string };
+  /** 方案一（增益补偿）舒适度档位；缺省按 'balanced' 处理，兼容旧配置。 */
+  gainComfort?: GainComfortPreset;
   frequencyLowering: {
+    advanced?: {
+      mode: import('./remap').RemapMode;
+      leftDb: number | null;
+      rightDb: number | null;
+    };
     enabled: boolean;
     shiftHz: number | null;
     fmin: number;

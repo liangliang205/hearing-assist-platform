@@ -9,6 +9,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod render;
+use hearlink_audio::{lowering::{AppliedPlan, Pipeline}, profile::CompensationConfig};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -29,6 +31,7 @@ const TAKEOVER_DEVICE: &str = "CABLE Input";
 struct EngineStatus {
     running: bool,
     pid: Option<u32>,
+    applied: Option<AppliedPlan>,
     profile_path: String,
     log_path: String,
 }
@@ -126,6 +129,12 @@ fn status_snapshot(handle: &EngineHandle) -> EngineStatus {
     EngineStatus {
         running,
         pid,
+        applied: pid.and_then(|id| {
+            let bytes = std::fs::read(app_dir().join("applied.json")).ok()?;
+            let snapshot: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            if snapshot["pid"].as_u64()? != u64::from(id) { return None; }
+            serde_json::from_value(snapshot["plan"].clone()).ok()
+        }),
         profile_path: profile_path().display().to_string(),
         log_path: log_path().display().to_string(),
     }
@@ -133,8 +142,9 @@ fn status_snapshot(handle: &EngineHandle) -> EngineStatus {
 
 /// 原子写配置：先写临时文件再改名，引擎那边就不会读到半截 JSON。
 fn write_profile(json: &str) -> Result<(), String> {
-    serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|err| format!("补偿配置不是合法 JSON：{err}"))?;
+    let config: CompensationConfig = serde_json::from_str(json)
+        .map_err(|err| format!("补偿配置无效：{err}"))?;
+    Pipeline::try_new(&config, 48000.0)?;
 
     let path = profile_path();
     let dir = path.parent().ok_or_else(|| "无法确定配置目录".to_string())?;
@@ -167,6 +177,8 @@ fn spawn_engine(profile: &Path, stop_flag: &Path) -> Result<Child, String> {
         .arg("run")
         .arg("--profile")
         .arg(profile)
+        .arg("--status-file")
+        .arg(app_dir().join("applied.json"))
         .arg("--input")
         .arg(CAPTURE_DEVICE)
         .arg("--output")
@@ -248,6 +260,7 @@ fn start_engine(
 
     let stop_flag = stop_flag_path();
     let _ = std::fs::remove_file(&stop_flag);
+    let _ = std::fs::remove_file(app_dir().join("applied.json"));
     let mut child = spawn_engine(&profile, &stop_flag)?;
 
     // 引擎起流需要一点时间；期间若退出，说明参数或设备有问题，把日志带回去
@@ -514,7 +527,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 fn main() {
     tauri::Builder::default()
         .manage(EngineHandle::new())
+        .manage(render::Jobs::default())
         .invoke_handler(tauri::generate_handler![
+            render::render_begin,
+            render::render_chunk,
+            render::render_end,
             system_engine_status,
             system_profile_write,
             system_engine_start,

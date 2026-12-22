@@ -91,12 +91,10 @@ export function App() {
         <div className="statusbar">
           <span>HearLink v0.1.0</span>
           <span>
-            存储：
-            {desktopShell ? 'SQLite（本机）' : 'localStorage（本机）'}
-            {user ? ' + 云端同步' : ''}
+            {desktopShell ? 'SQLite' : 'localStorage'}
+            {user ? ' · 已同步' : ''}
           </span>
-          <span>处理：{desktopShell ? 'Rust 引擎（试听用 Web Audio）' : '浏览器 Web Audio'}</span>
-          <span className="statusbar-right">测听结果仅作辅助参考，不作为医疗诊断</span>
+          <span className="statusbar-right">仅作辅助参考，不作医疗诊断</span>
         </div>
       </Layout>
     </Layout>

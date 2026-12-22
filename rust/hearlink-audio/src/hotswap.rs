@@ -25,8 +25,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 const MAILBOX: usize = 4;
 
-pub fn build_processor(config: &CompensationConfig, sample_rate: f32) -> Pipeline {
-    Pipeline::from_config(config, sample_rate)
+#[cfg(test)]
+fn build_processor(config: &CompensationConfig, sample_rate: f32) -> Pipeline {
+    Pipeline::try_new(config, sample_rate).unwrap()
 }
 
 /// 文件指纹：mtime + 长度。改一次内容必然变，`touch` 也算变（重建一次无害）。
@@ -59,11 +60,14 @@ impl HotSwap {
     /// **音频回调**调用：有新配置就换上，旧配置丢进 retired 队列。
     /// 返回是否发生了替换。
     pub fn poll(&self, current: &mut Option<Pipeline>) -> bool {
+        if self.retired.is_full() {
+            return false;
+        }
         let Some(next) = self.incoming.pop() else {
             return false;
         };
         if let Some(old) = current.replace(next) {
-            // 队列满（watcher 没来得及收）时只能就地析构，属于罕见情况
+            // 唯一生产者在 pop 前已确认有回收空间。
             let _ = self.retired.push(old);
         }
         true
@@ -98,16 +102,18 @@ pub struct Watcher {
     path: PathBuf,
     sample_rate: f32,
     hot: HotSwap,
+    pub initial: Option<Fingerprint>,
 }
 
 impl Watcher {
     pub fn new(path: impl Into<PathBuf>, sample_rate: f32, hot: HotSwap) -> Self {
-        Self { path: path.into(), sample_rate, hot }
+        let path = path.into();
+        Self { initial: fingerprint(&path), path, sample_rate, hot }
     }
 
     /// 阻塞轮询，直到 `stop` 置位。
     pub fn run(self, stop: Arc<AtomicBool>) {
-        let mut seen = fingerprint(&self.path);
+        let mut seen = self.initial;
         let mut last_error: Option<String> = None;
 
         while !stop.load(Ordering::Relaxed) {
@@ -138,7 +144,7 @@ impl Watcher {
             let lowering = config
                 .lowering_settings()
                 .and_then(|settings| settings.sanitize(self.sample_rate));
-            match self.hot.publish(build_processor(&config, self.sample_rate)) {
+            match Pipeline::try_new(&config, self.sample_rate).and_then(|p| self.hot.publish(p)) {
                 Ok(()) => {
                     seen = Some(current);
                     last_error = None;
@@ -152,11 +158,10 @@ impl Watcher {
                                 settings.fmin, settings.fmax, settings.shift_hz
                             ),
                             None => println!(
-                                "配置已热更新：增益补偿 左 {} 段 / 右 {} 段，前置增益 L{:+.1}dB R{:+.1}dB",
+                                "配置已热更新：增益补偿（{} · 3 频段 WDRC + 5 ms 前瞻限幅）左 {} 段 / 右 {} 段",
+                                config.gain_comfort.label(),
                                 config.bands_for(true).len(),
                                 config.bands_for(false).len(),
-                                config.pre_gain_for(true),
-                                config.pre_gain_for(false)
                             ),
                         }
                     }
@@ -235,6 +240,24 @@ mod tests {
         ));
         assert!(!hot.poll(&mut current));
         assert!(current.is_some());
+    }
+
+    #[test]
+    fn full_retirement_queue_defers_swap_without_losing_revision() {
+        let hot = HotSwap::new();
+        let mut cfg: CompensationConfig = serde_json::from_str(
+            include_str!("../sample-profile-lowering.json")
+        ).unwrap();
+        let mut current = Some(build_processor(&cfg, 48000.0));
+        for revision in 1..=MAILBOX + 1 {
+            cfg.revision = revision as u64;
+            hot.publish(build_processor(&cfg, 48000.0)).unwrap();
+            assert_eq!(hot.poll(&mut current), revision <= MAILBOX);
+        }
+        assert_eq!(current.as_ref().unwrap().plan.revision, MAILBOX as u64);
+        hot.drain_retired();
+        assert!(hot.poll(&mut current));
+        assert_eq!(current.unwrap().plan.revision, (MAILBOX + 1) as u64);
     }
 
     #[test]

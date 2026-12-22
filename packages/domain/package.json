@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/audiogram.test.ts src/description.test.ts src/frequencies.test.ts src/hearingTest.test.ts src/merge.test.ts src/schemes.test.ts"
+    "test": "tsx --test src/audiogram.test.ts src/description.test.ts src/frequencies.test.ts src/hearingTest.test.ts src/merge.test.ts src/profileImport.test.ts src/schemes.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

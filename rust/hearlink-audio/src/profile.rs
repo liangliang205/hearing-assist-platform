@@ -31,11 +31,35 @@ pub struct Ears {
     pub right: Option<EarSettings>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GainComfortPreset {
+    /// 均衡清晰（默认，研究报告 M3）
+    #[default]
+    Balanced,
+    /// 柔和舒适（研究报告 M4）
+    Gentle,
+}
+
+impl GainComfortPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "均衡清晰",
+            Self::Gentle => "柔和舒适",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompensationConfig {
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default)]
+    pub revision: u64,
     pub ears: Ears,
+    /// 方案一（增益补偿）舒适度档位；缺省按均衡清晰处理，兼容旧配置。
+    #[serde(default, rename = "gainComfort")]
+    pub gain_comfort: GainComfortPreset,
     /// 方案二（频率重映射）参数，由桌面端写入；`enabled: false` 时引擎只做增益补偿。
     #[serde(default, rename = "frequencyLowering")]
     pub frequency_lowering: Option<FrequencyLoweringConfig>,
@@ -49,6 +73,8 @@ pub struct CompensationConfig {
 pub struct FrequencyLoweringConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub advanced: Option<Advanced>,
     /// 未给时按半带宽推导（见 `LoweringSettings::default_shift`）
     #[serde(default)]
     pub shift_hz: Option<f32>,
@@ -113,8 +139,19 @@ impl CompensationConfig {
         let fmax = config.fmax.unwrap_or(DEFAULT_FMAX);
         let shift_hz = config
             .shift_hz
-            .filter(|shift| shift.is_finite() && *shift > 0.0)
             .unwrap_or_else(|| LoweringSettings::default_shift(fmin, fmax));
         Some(LoweringSettings { fmin, fmax, shift_hz })
     }
 }
+
+#[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Advanced {
+    pub mode: Mode,
+    pub left_db: Option<f32>,
+    pub right_db: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode { Narrow, Gated, Compression }

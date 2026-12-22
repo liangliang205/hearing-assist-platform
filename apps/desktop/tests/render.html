@@ -1,0 +1,88 @@
+<!doctype html><meta charset="utf-8"><title>HearLink offline render smoke test</title>
+<script type="module">
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { RemapPanel } from '../src/components/RemapPanel';
+import { experimental, withRemap } from '@hearlink/domain';
+import { invoke } from '@tauri-apps/api/core';
+import { encodeWav, processAudioFile, renderEnhancedBuffer } from '../src/audio/render';
+import { renderNative } from '../src/desktop/render';
+
+const check = (ok, message) => { if (!ok) throw new Error(message); };
+async function test() {
+  const config = {
+    version: 1, ears: { LEFT: { eqBands: [], preGainDb: 0 }, RIGHT: null },
+    frequencyLowering: { enabled: true, fmin: 4000, fmax: 8000, shiftHz: null },
+  };
+  const mount = document.createElement('div');
+  document.body.appendChild(mount);
+  const root = createRoot(mount);
+  let applied;
+  flushSync(() => root.render(createElement(RemapPanel, {
+    config, active:null, apply: settings => { applied=settings; },
+  })));
+  check(mount.querySelector('svg[aria-label*="kHz"]'), 'frequency map missing');
+  for (const [name, mode] of [['窄带搬移','narrow'], ['条件门控','gated'], ['频率压缩','compression']]) {
+    const label = [...mount.querySelectorAll('.ant-segmented-item-label')].find(el=>el.textContent===name);
+    flushSync(()=>label.click());
+    const button = [...mount.querySelectorAll('button')].find(el=>el.textContent==='应用'+name);
+    button.click();
+    check(applied.mode===mode && applied.levels.RIGHT===null,'panel apply failed '+name);
+  }
+  root.unmount();
+  const length = 131105;
+  const ctx = new AudioContext();
+  try {
+    const input = ctx.createBuffer(2, length, ctx.sampleRate);
+    const left = input.getChannelData(0);
+    for (let i = 0; i < length; i++) left[i] = 0.2 * Math.sin(2*Math.PI*6000*i/ctx.sampleRate);
+    const file = new File([encodeWav(input)], 'tone.wav', { type: 'audio/wav' });
+    const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
+    const preview = await renderEnhancedBuffer(decoded, config, 'frequencyLowering');
+    const exported = await processAudioFile(file, config, 'frequencyLowering');
+    const wav = new Uint8Array(await exported.blob.arrayBuffer());
+    const expected = new Uint8Array(await encodeWav(preview.buffer).arrayBuffer());
+    check(wav.length === length * 4 + 44 && wav.every((b,i) => b === expected[i]), 'WAV mismatch');
+    check(preview.buffer.getChannelData(1).every(s => s === 0), 'channel leakage');
+    const hz = 6000 - Math.round(2000*1024/ctx.sampleRate)*ctx.sampleRate/1024;
+    const data = preview.buffer.getChannelData(0);
+    let re = 0, im = 0;
+    for (let i = 1024; i < length-1024; i++) {
+      const phase = 2*Math.PI*hz*i/ctx.sampleRate;
+      re += data[i]*Math.cos(phase);
+      im += data[i]*Math.sin(phase);
+    }
+    const amplitude = 2*Math.hypot(re,im)/(length-2048);
+    check(Math.abs(amplitude-0.14)<0.002, 'wrong shifted amplitude '+amplitude);
+    const short = ctx.createBuffer(1, 127, ctx.sampleRate);
+    short.getChannelData(0)[126] = 0.2;
+    const mono = await renderNative(short, config);
+    check(mono.buffer.getChannelData(1)[126]>0.15, 'lost mono tail');
+    const abort = new AbortController();
+    const pending = renderNative(input, config, abort.signal);
+    setTimeout(() => abort.abort(), 0);
+    await pending.then(() => { throw new Error('missing cancel'); }, e => check(e.name === 'AbortError', String(e)));
+    for (const mode of ['narrow','gated','compression']) {
+      const advanced = withRemap(config,{...experimental,mode,source:6000});
+      const rendered = await renderNative(decoded, advanced);
+      check(rendered.plan.advanced.mode === mode, 'mode mismatch '+mode);
+      check(rendered.plan.delayFrames === 1024 + Math.round(ctx.sampleRate*0.003), 'delay mismatch');
+      check(rendered.buffer.getChannelData(1).every(v=>v===0), 'right channel changed');
+      const testFile = await processAudioFile(file, advanced, 'frequencyLowering');
+      const bytes = new Uint8Array(await testFile.blob.arrayBuffer());
+      const ref = new Uint8Array(await encodeWav(rendered.buffer).arrayBuffer());
+      check(bytes.length===wav.length && bytes.every((b,i)=>b===ref[i]), 'export mismatch '+mode);
+      check(!testFile.description.includes('增益补偿'), 'wrong description '+mode);
+    }
+    config.frequencyLowering.enabled = false;
+    const eq = await renderEnhancedBuffer(short, config, 'gain');
+    check(eq.buffer.getChannelData(1)[126] === short.getChannelData(0)[126], 'EQ mismatch');
+    return 'PASS WebView2 + remap panel | '+preview.description+' | amplitude '+amplitude.toFixed(5)+' | '+length+' frames, identical WAV, mono tail, cancel, narrow, gated, compression, EQ';
+  } finally {
+    await ctx.close();
+  }
+}
+test().then(details => invoke('smoke_result', {ok:true, details}),
+  e => invoke('smoke_result', {ok:false, details:String(e)+' '+(e.stack||'')}));
+</script>

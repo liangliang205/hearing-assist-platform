@@ -4,7 +4,6 @@ import type {
   Ear,
   EqBand,
   LimiterSettings,
-  ProcessingScheme,
 } from '@hearlink/domain';
 import { dbToLinear, linearToDb } from './audioEngine';
 
@@ -173,38 +172,4 @@ export function createStereoChain(
       right.dispose();
     },
   };
-}
-
-/** 方案尚未实现时抛出，调用方据此提示用户而不是静默降级。 */
-export class SchemeNotImplementedError extends Error {
-  constructor(readonly scheme: ProcessingScheme) {
-    super(`处理方案「${scheme}」尚未实现`);
-    this.name = 'SchemeNotImplementedError';
-  }
-}
-
-/**
- * 处理器的统一入口：按方案创建处理链。
- *
- * 方案一（gain）直接返回双耳增益补偿链；
- * 方案二（frequencyLowering）是 v0.2 的接入点——实现时在这里返回
- * 同样满足 `StereoEnhancementChain` 接口的对象即可，调用方（试听、文件导出、
- * 未来的系统级处理）都不需要改动。
- */
-export function createProcessor(
-  scheme: ProcessingScheme,
-  context: BaseAudioContext,
-  config: CompensationConfig,
-): StereoEnhancementChain {
-  switch (scheme) {
-    case 'gain':
-      return createStereoChain(context, config);
-    case 'frequencyLowering':
-      // TODO(v0.2)：STFT/滤波器组搬移，输出仍为 StereoEnhancementChain
-      throw new SchemeNotImplementedError(scheme);
-    default: {
-      const exhaustive: never = scheme;
-      throw new Error(`未知处理方案：${String(exhaustive)}`);
-    }
-  }
 }

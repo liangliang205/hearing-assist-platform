@@ -29,12 +29,10 @@ import {
   createStaircase,
   createVerification,
   currentVerificationStimulus,
-  describeHearing,
   EAR_LABELS,
   frequenciesFor,
   isAscending,
   MAX_LEVEL_DB,
-  STIMULUS_HINTS,
   STIMULUS_LABELS,
   TEST_FREQUENCY_SETS,
   THRESHOLD_STIMULUS,
@@ -50,6 +48,7 @@ import { ensureAudioReady } from '../audio/audioEngine';
 import { playTone, stopTone, type ToneEar } from '../audio/tonePlayer';
 import { autoSync } from '../api/sync';
 import { AudiogramChart, GainCurveChart } from '../components/charts';
+import { HearingInsights } from '../components/HearingInsights';
 import { localStore } from '../store';
 import { applyEar, configFromProfile, emptyProfile } from '../store/profile';
 
@@ -70,67 +69,6 @@ function testProfileName(): string {
 
 function formatFrequency(frequency: number): string {
   return frequency >= 1000 ? `${frequency / 1000} kHz` : `${frequency} Hz`;
-}
-
-/** 测听完成后的通俗解读：告诉用户各频段听音情况与影响。 */
-function HearingInsights({ config }: { config: CompensationConfig }) {
-  const ears: Ear[] = ['LEFT', 'RIGHT'];
-  const tips = Array.from(
-    new Set(
-      ears.flatMap((ear) => {
-        const earConfig = config.ears[ear];
-        return earConfig ? describeHearing(earConfig.audiogram).tips : [];
-      }),
-    ),
-  );
-
-  return (
-    <Card bordered={false} title="结果解读">
-      <Space direction="vertical" size={14} style={{ width: '100%' }}>
-        {ears.map((ear) => {
-          const earConfig = config.ears[ear];
-          if (!earConfig) {
-            return (
-              <Typography.Text key={ear} type="secondary">
-                {EAR_LABELS[ear]}：尚未测听
-              </Typography.Text>
-            );
-          }
-          const description = describeHearing(earConfig.audiogram);
-          return (
-            <div key={ear}>
-              <Space style={{ marginBottom: 4 }}>
-                <Tag color={ear === 'LEFT' ? 'blue' : 'red'}>{EAR_LABELS[ear]}</Tag>
-                <Typography.Text strong>{description.headline}</Typography.Text>
-              </Space>
-              <ul className="plain-list">
-                {description.bands.map((band) => (
-                  <li key={band.key}>
-                    <Typography.Text type={band.severity === 'good' ? 'secondary' : undefined}>
-                      {band.text}
-                    </Typography.Text>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          );
-        })}
-
-        <Alert
-          type="info"
-          showIcon
-          message="使用建议"
-          description={
-            <ul className="plain-list">
-              {tips.map((tip) => (
-                <li key={tip}>{tip}</li>
-              ))}
-            </ul>
-          }
-        />
-      </Space>
-    </Card>
-  );
 }
 
 export function HearingTestPage() {
@@ -540,24 +478,9 @@ export function HearingTestPage() {
     return (
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
         <Card bordered={false} title="准备">
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message="开始前请确认"
-            description={
-              <ul className="plain-list">
-                <li>佩戴耳机（不建议用外放），并在安静环境中进行。</li>
-                <li>把系统音量调到「平时听音乐的舒适音量」，全程保持不变。</li>
-                <li>测听时会单耳播放：测左耳时只有左声道出声，测右耳时只有右声道出声。</li>
-                <li>
-                  顺序从 1000 Hz 开始，再测高频、最后测低频；每个频点先用脉冲纯音判阈，
-                  再用连续纯音和啭音各确认一次。
-                </li>
-                <li>建议先做右耳再做左耳，单耳约 4～7 分钟。</li>
-              </ul>
-            }
-          />
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+            请在安静环境下佩戴耳机，保持系统音量舒适且全程不变。
+          </Typography.Paragraph>
 
           <Divider orientation="left" plain>
             ① 音量校准
@@ -574,9 +497,6 @@ export function HearingTestPage() {
               更响
             </Button>
           </Space>
-          <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0 }}>
-            听到即可，不需要很响。听不到就先调大系统音量；太刺耳就调小，然后点「更轻 / 更响」微调。
-          </Typography.Paragraph>
 
           <Divider orientation="left" plain>
             ② 声道检查
@@ -597,9 +517,6 @@ export function HearingTestPage() {
               右耳听到
             </Checkbox>
           </Space>
-          <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0 }}>
-            用于确认耳机左右没有戴反。若单侧完全听不到，也可以继续测另一侧。
-          </Typography.Paragraph>
 
           <Divider orientation="left" plain>
             ③ 测听设置
@@ -723,13 +640,6 @@ export function HearingTestPage() {
                   </Tag>
                 ) : null}
               </Typography.Text>
-              <div style={{ marginTop: 6 }}>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {verification
-                    ? `已判出阈值，正在用「${STIMULUS_LABELS[stimulus]}」再确认：${STIMULUS_HINTS[stimulus]}。若这次没听到，会自动提高 5 dB 重新确认。`
-                    : `判阈阶段使用「${STIMULUS_LABELS[stimulus]}」：${STIMULUS_HINTS[stimulus]}。`}
-                </Typography.Text>
-              </div>
             </Col>
             <Col>
               <Progress
@@ -769,8 +679,8 @@ export function HearingTestPage() {
             </Button>
           </Space>
 
-          <Typography.Paragraph type="secondary" style={{ marginTop: 16, marginBottom: 0 }}>
-            提示：测试音持续约 1.2 秒，只在一侧耳播放。请在提示音结束后作答；不确定时以「没听到」为准更稳妥。
+          <Typography.Paragraph type="secondary" style={{ marginTop: 14, marginBottom: 0, fontSize: 12 }}>
+            快捷键：空格 / 1 听到了 · 2 没听到 · R 重听
           </Typography.Paragraph>
         </Card>
 
@@ -826,9 +736,7 @@ export function HearingTestPage() {
             自测完成
           </Typography.Title>
           <Typography.Text type="secondary">
-            已生成双耳补偿配置
-            {createdProfileName ? `，保存为档案「${createdProfileName}」` : ''}
-            ，可直接用于声音增强，也可导出给后续桌面端使用。
+            {createdProfileName ? `已保存至档案「${createdProfileName}」` : '已生成双耳补偿配置'}
           </Typography.Text>
           <Space>
             <Button type="primary" onClick={() => navigate('/profile')}>

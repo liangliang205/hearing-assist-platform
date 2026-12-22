@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, Card, Col, List, Row, Space, Statistic, Tag, Typography } from 'antd';
+import { Button, Card, Col, List, Row, Space, Statistic, Tag, Typography } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import { describeHearing, EAR_LABELS, type Ear } from '@hearlink/domain';
 import { AudiogramChart } from '../components/charts';
@@ -45,11 +45,11 @@ export function OverviewPage() {
             <Typography.Title level={4} style={{ margin: 0 }}>
               {profile ? profile.name : '欢迎使用 HearLink'}
             </Typography.Title>
-            <Typography.Text type="secondary">
-              {hasProfile
-                ? '当前档案已就绪，可以在「声音增强」里试听补偿效果。'
-                : '先做一次双耳纯音自测，才能生成属于你的补偿方案。'}
-            </Typography.Text>
+            {!hasProfile ? (
+              <Typography.Text type="secondary">
+                先完成一次双耳纯音自测以生成补偿方案。
+              </Typography.Text>
+            ) : null}
           </Col>
           <Col>
             <Space>
@@ -179,50 +179,18 @@ export function OverviewPage() {
         </Col>
         <Col xs={24} lg={12}>
           <Card bordered={false} title="运行状态">
-            <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              <Space>
-                <Tag color="green">本地模式</Tag>
-                <Typography.Text type="secondary">数据仅存本机，不上传</Typography.Text>
-              </Space>
-              <Space>
-                {desktopShell ? (
-                  <>
-                    <Tag color="green">桌面版</Tag>
-                    <Typography.Text type="secondary">Tauri 外壳 + Rust 音频引擎</Typography.Text>
-                  </>
-                ) : (
-                  <>
-                    <Tag color="default">浏览器预览</Tag>
-                    <Typography.Text type="secondary">桌面版可接管系统声音</Typography.Text>
-                  </>
-                )}
-              </Space>
-              <Space>
-                {engine?.running ? (
-                  <>
-                    <Tag color="green">系统全局</Tag>
-                    <Typography.Text type="secondary">系统所有声音已按当前档案处理</Typography.Text>
-                  </>
-                ) : (
-                  <>
-                    <Tag color="orange">系统级处理未启用</Tag>
-                    <Typography.Text type="secondary">
-                      {desktopShell ? '在「声音增强」页一键开启' : '需要桌面版（虚拟声卡）'}
-                    </Typography.Text>
-                  </>
-                )}
-              </Space>
+            <Space wrap size={8}>
+              <Tag color="green">本地模式</Tag>
+              <Tag color={desktopShell ? 'green' : 'default'}>
+                {desktopShell ? '桌面版' : '浏览器预览'}
+              </Tag>
+              <Tag color={engine?.running ? 'green' : 'orange'}>
+                {engine?.running ? '系统增强运行中' : '系统增强未开启'}
+              </Tag>
             </Space>
           </Card>
         </Col>
       </Row>
-
-      <Alert
-        type="warning"
-        showIcon
-        message="使用边界"
-        description="本工具生成的是相对听阈，未做声学校准，仅用于个性化补偿与前后对比，不作为医疗诊断依据。"
-      />
     </Space>
   );
 }

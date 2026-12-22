@@ -17,7 +17,8 @@
 //! - 原频段保留（只叠加副本，不挖掉），避免把用户还有残余听力的 4–8 kHz 弄没；
 //! - 延迟 = 一个帧长（1024 点 ≈ 21 ms @ 48 kHz）。
 
-use crate::profile::CompensationConfig;
+use crate::profile::{CompensationConfig, GainComfortPreset};
+use crate::wdrc::StereoWdrc;
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ impl LoweringSettings {
     }
 }
 
-fn sqrt_hann(size: usize) -> Vec<f32> {
+pub(crate) fn sqrt_hann(size: usize) -> Vec<f32> {
     (0..size)
         .map(|index| {
             let phase = 2.0 * std::f32::consts::PI * index as f32 / size as f32;
@@ -84,7 +85,7 @@ pub struct LoweringChannel {
     ifft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
     spec: Vec<Complex<f32>>,
-    frame: Vec<f32>,
+    scratch: Vec<Complex<f32>>,
     /// 最近 FFT_SIZE 个输入样本
     history: Vec<f32>,
     pending: Vec<f32>,
@@ -110,12 +111,15 @@ impl LoweringChannel {
         let bin_hi = bin(settings.fmax).clamp(bin_lo as isize, half) as usize;
         let shift_bins = bin(settings.shift_hz).clamp(1, half) as usize;
 
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let ifft = planner.plan_fft_inverse(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len().max(ifft.get_inplace_scratch_len());
         Self {
-            fft: planner.plan_fft_forward(FFT_SIZE),
-            ifft: planner.plan_fft_inverse(FFT_SIZE),
+            fft,
+            ifft,
             window,
             spec: vec![Complex::new(0.0, 0.0); FFT_SIZE],
-            frame: vec![0.0; FFT_SIZE],
+            scratch: vec![Complex::default(); scratch_len],
             history: vec![0.0; FFT_SIZE],
             pending: Vec::with_capacity(HOP),
             ola: vec![0.0; FFT_SIZE],
@@ -150,10 +154,9 @@ impl LoweringChannel {
 
     fn process_frame(&mut self) {
         for index in 0..FFT_SIZE {
-            self.frame[index] = self.history[index] * self.window[index];
-            self.spec[index] = Complex::new(self.frame[index], 0.0);
+            self.spec[index] = Complex::new(self.history[index] * self.window[index], 0.0);
         }
-        self.fft.process(&mut self.spec);
+        self.fft.process_with_scratch(&mut self.spec, &mut self.scratch);
 
         // 搬移量为奇数 bin 时，相邻两帧在目标频率上相位差 π，需要翻转符号
         let flip = (self.frame_index as usize * self.shift_bins) % 2 == 1;
@@ -174,7 +177,7 @@ impl LoweringChannel {
             self.spec[mirror_target] += mirror_value;
         }
 
-        self.ifft.process(&mut self.spec);
+        self.ifft.process_with_scratch(&mut self.spec, &mut self.scratch);
 
         let scale = 1.0 / FFT_SIZE as f32;
         for index in 0..FFT_SIZE {
@@ -185,11 +188,30 @@ impl LoweringChannel {
     }
 }
 
-/// 双耳完整处理管线：先做增益补偿（EQ），再（可选）做频率重映射。
+/// 回调生效后在普通线程序列化。
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedPlan {
+    pub revision: u64,
+    pub sample_rate: u32,
+    pub delay_frames: usize,
+    pub bypass: bool,
+    pub shift_hz: Option<f32>,
+    pub source_hz: Option<[f32; 2]>,
+    pub advanced: Option<crate::profile::Advanced>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_comfort: Option<GainComfortPreset>,
+}
+
+/// 直通、双耳三频段 WDRC 增益补偿或频率重映射，三者互斥。
 ///
-/// 两个方案共用这一条链，桌面端换档案时整体热替换。
+/// 两个方案共用这一条链，桌面端换档案或切舒适度档位时整体热替换。
 pub struct Pipeline {
+    pub plan: AppliedPlan,
+    remap: Option<Box<crate::remap::Remap>>,
+    #[cfg(test)]
     eq: crate::biquad::StereoProcessor,
+    wdrc: Option<StereoWdrc>,
     lowering_left: Option<LoweringChannel>,
     lowering_right: Option<LoweringChannel>,
     /// 直通（A/B 听原音）：不做任何处理
@@ -197,19 +219,66 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn from_config(config: &CompensationConfig, sample_rate: f32) -> Self {
-        if config.bypass {
-            return Self {
+    pub fn try_new(config: &CompensationConfig, sample_rate: f32) -> Result<Self, String> {
+        if !config.bypass && config.frequency_lowering.as_ref().filter(|f|f.enabled)
+            .and_then(|f|f.advanced).is_some_and(|a| a.mode == crate::profile::Mode::Compression) {
+            return Err("频率压缩仅用于离线对照".into());
+        }
+        Self::for_render(config, sample_rate)
+    }
+
+    pub(crate) fn for_render(config: &CompensationConfig, sample_rate: f32) -> Result<Self, String> {
+        if config.version != 1
+            || !sample_rate.is_finite()
+            || !(16000.0..=192000.0).contains(&sample_rate)
+        {
+            return Err("不支持的配置版本或采样率".into());
+        }
+        let settings = if config.bypass { None } else { config.lowering_settings() };
+        let advanced = config.frequency_lowering.as_ref()
+            .filter(|f| f.enabled && !config.bypass)
+            .and_then(|f| f.advanced);
+        if let Some(request) = settings.filter(|_| advanced.is_none()) {
+            let checked = request.sanitize(sample_rate)
+                .ok_or("重映射频段无效，请检查听力档案或改选增益补偿")?;
+            let bin = |hz: f32| (hz / sample_rate * FFT_SIZE as f32).round();
+            if checked != request || bin(checked.shift_hz) < 1.0
+                || bin(checked.fmin) <= bin(checked.shift_hz)
+            {
+                return Err("无法完整搬移，请检查重映射频段和位移量".into());
+            }
+        }
+        let mut plan = AppliedPlan {
+            revision: config.revision,
+            sample_rate: sample_rate as u32,
+            delay_frames: 0,
+            bypass: config.bypass,
+            shift_hz: None,
+            source_hz: None,
+            advanced,
+            gain_comfort: None,
+        };
+        if config.bypass || advanced.is_some() {
+            let remap = match (advanced, settings) {
+                (Some(options), Some(settings)) => Some(Box::new(crate::remap::Remap::new(options, settings, config, &mut plan)?)),
+                _ => None,
+            };
+            return Ok(Self {
+                remap,
+                plan,
+                #[cfg(test)]
                 eq: crate::biquad::StereoProcessor {
                     left: crate::biquad::ChannelChain::new(&[], 0.0, sample_rate),
                     right: crate::biquad::ChannelChain::new(&[], 0.0, sample_rate),
                 },
+                wdrc: None,
                 lowering_left: None,
                 lowering_right: None,
-                bypass: true,
-            };
+                bypass: config.bypass,
+            });
         }
 
+        #[cfg(test)]
         let eq = crate::biquad::StereoProcessor {
             left: crate::biquad::ChannelChain::new(
                 &config.bands_for(true),
@@ -223,9 +292,6 @@ impl Pipeline {
             ),
         };
 
-        let settings = config
-            .lowering_settings()
-            .and_then(|settings| settings.sanitize(sample_rate));
         let (lowering_left, lowering_right) = match settings {
             Some(settings) => (
                 Some(LoweringChannel::new(settings, sample_rate)),
@@ -234,11 +300,35 @@ impl Pipeline {
             None => (None, None),
         };
 
-        Self { eq, lowering_left, lowering_right, bypass: false }
+        let wdrc = if lowering_left.is_some() {
+            None
+        } else {
+            StereoWdrc::from_config(config, sample_rate)
+        };
+
+        if let Some(channel) = &lowering_left {
+            let step = sample_rate / FFT_SIZE as f32;
+            plan.shift_hz = Some(channel.shift_bins as f32 * step);
+            plan.source_hz = Some([channel.bin_lo as f32 * step, channel.bin_hi as f32 * step]);
+            plan.delay_frames = FFT_SIZE;
+        } else if let Some(ref wdrc) = wdrc {
+            plan.delay_frames = wdrc.delay_frames();
+            plan.gain_comfort = Some(wdrc.preset());
+        }
+        Ok(Self {
+            plan,
+            remap: None,
+            #[cfg(test)]
+            eq,
+            wdrc,
+            lowering_left,
+            lowering_right,
+            bypass: false,
+        })
     }
 
     pub fn lowering_active(&self) -> bool {
-        self.lowering_left.is_some()
+        self.remap.is_some() || self.lowering_left.is_some()
     }
 
     /// 当前是否处于直通（原音对比）状态。
@@ -260,6 +350,9 @@ impl Pipeline {
             return (left, right);
         }
 
+        if let Some(remap) = &mut self.remap {
+            return remap.process(left, right);
+        }
         // 两个方案互斥：开了频率重映射就只做搬移，不再叠加增益补偿
         if let (Some(lowering_left), Some(lowering_right)) =
             (&mut self.lowering_left, &mut self.lowering_right)
@@ -269,9 +362,11 @@ impl Pipeline {
             return (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0));
         }
 
-        let (left, right) = self.eq.process_frame(left, right);
-        // 搬移是叠加式的，输出可能超过 ±1；在链路末端限幅，避免数字过载
-        (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
+        if let Some(wdrc) = &mut self.wdrc {
+            return wdrc.process_frame(left, right);
+        }
+
+        (left, right)
     }
 }
 
@@ -385,11 +480,13 @@ mod tests {
         let sample_rate = 48_000.0;
         let config = CompensationConfig {
             version: 1,
+            revision: 0,
+            gain_comfort: GainComfortPreset::Balanced,
             ears: crate::profile::Ears { left: None, right: None },
             frequency_lowering: None,
             bypass: false,
         };
-        let mut pipeline = Pipeline::from_config(&config, sample_rate);
+        let mut pipeline = Pipeline::try_new(&config, sample_rate).unwrap();
         assert!(!pipeline.lowering_active());
         assert!(!pipeline.is_bypass());
         let (left, _right) = pipeline.process_frame(0.25, -0.25);
@@ -403,7 +500,7 @@ mod tests {
         let mut config = config_with_boost_and_lowering(false);
         config.bypass = true;
 
-        let pipeline = Pipeline::from_config(&config, sample_rate);
+        let pipeline = Pipeline::try_new(&config, sample_rate).unwrap();
         assert!(pipeline.is_bypass());
 
         let amplitude = run_500hz(&config, sample_rate);
@@ -416,6 +513,8 @@ mod tests {
     fn config_with_boost_and_lowering(enabled: bool) -> CompensationConfig {
         CompensationConfig {
             version: 1,
+            revision: 0,
+            gain_comfort: GainComfortPreset::Balanced,
             ears: crate::profile::Ears {
                 left: Some(crate::profile::EarSettings {
                     eq_bands: vec![crate::profile::EqBand {
@@ -428,6 +527,7 @@ mod tests {
                 right: None,
             },
             frequency_lowering: Some(crate::profile::FrequencyLoweringConfig {
+                advanced: None,
                 enabled,
                 shift_hz: Some(2000.0),
                 fmin: Some(4000.0),
@@ -439,7 +539,7 @@ mod tests {
 
     /// 500 Hz 正弦经过管线，返回稳态段在 500 Hz 处的幅度。
     fn run_500hz(config: &CompensationConfig, sample_rate: f32) -> f32 {
-        let mut pipeline = Pipeline::from_config(config, sample_rate);
+        let mut pipeline = Pipeline::try_new(config, sample_rate).unwrap();
         let mut output = Vec::new();
         for index in 0..48_000 {
             let t = index as f32 / sample_rate;
@@ -453,10 +553,10 @@ mod tests {
     #[test]
     fn gain_applies_when_lowering_disabled() {
         let amplitude = run_500hz(&config_with_boost_and_lowering(false), 48_000.0);
-        // +12 dB ≈ 4 倍
+        // 经三频段 WDRC 动态压缩后（500 Hz -17 dBFS，低频 CR=1.35），应明显高于原幅 0.2 且不削波
         assert!(
-            (amplitude - 0.8).abs() < 0.15,
-            "只做增益补偿时 500 Hz 应被放大约 4 倍，实测 {amplitude:.3}"
+            amplitude > 0.24 && amplitude < 0.90,
+            "只做增益补偿时 500 Hz 应被安全放大，实测 {amplitude:.3}"
         );
     }
 

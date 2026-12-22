@@ -5,9 +5,43 @@
  * 动态 import 也保证 Tauri API 不会进入 Web 构建的运行时。
  */
 import { useCallback, useEffect, useState } from 'react';
-import type { CompensationConfig } from '@hearlink/domain';
+import {
+  getGainComfortPreset,
+  type CompensationConfig,
+  type GainComfortPreset,
+} from '@hearlink/domain';
+
+export interface AppliedPlan {
+  revision: number;
+  sampleRate: number;
+  delayFrames: number;
+  bypass: boolean;
+  shiftHz: number | null;
+  sourceHz: [number, number] | null;
+  advanced?: CompensationConfig['frequencyLowering']['advanced'] | null;
+  gainComfort?: GainComfortPreset | null;
+}
+
+export function describePlan(plan: AppliedPlan): string {
+  const { shiftHz, sourceHz, sampleRate } = plan;
+  if (plan.bypass) return '原音直通';
+  if (plan.advanced?.mode === 'compression') {
+    const side = plan.advanced.leftDb == null ? '右耳' : plan.advanced.rightDb == null ? '左耳' : '双耳';
+    return `频率压缩 · ${side} · 3–8 → 3–5 kHz · 2.5:1 · ${sampleRate} Hz`;
+  }
+  if (shiftHz === null || sourceHz === null) {
+    return plan.gainComfort
+      ? `增益补偿 · ${getGainComfortPreset(plan.gainComfort).shortLabel}`
+      : '增益补偿';
+  }
+  const range = (shift: number) => sourceHz.map((f) => Math.round(f - shift)).join('–');
+  const extra = plan.advanced;
+  const label = extra ? `${extra.mode === 'gated' ? '门控' : '窄带'} · 左 ${extra.leftDb ?? '关'} / 右 ${extra.rightDb ?? '关'} dB` : '重映射';
+  return `${label} ${range(0)} → ${range(shiftHz)} Hz · 下移 ${shiftHz.toFixed(1)} Hz · ${sampleRate} Hz`;
+}
 
 export interface EngineStatus {
+  applied: AppliedPlan | null;
   running: boolean;
   pid: number | null;
   profilePath: string;

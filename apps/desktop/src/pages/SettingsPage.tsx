@@ -3,9 +3,11 @@ import { Button, Card, Descriptions, Popconfirm, Space, Tag, Typography, message
 import { localStore } from '../store';
 import { downloadBlob } from '../audio/render';
 import { useAuth } from '../auth/AuthProvider';
+import { isDesktopShell } from '../desktop/systemEngine';
 import { usePrivacy } from '../privacy/PrivacyProvider';
 
 export function SettingsPage() {
+  const desktopShell = isDesktopShell();
   const [profileCount, setProfileCount] = useState(0);
   const [sessionCount, setSessionCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -79,9 +81,6 @@ export function SettingsPage() {
             <Button danger>清空全部数据</Button>
           </Popconfirm>
         </Space>
-        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
-          导出的 JSON 包含全部档案与测听记录，可用于备份或迁移到另一台电脑。
-        </Typography.Paragraph>
       </Card>
 
       <Card bordered={false} title="账号与隐私">
@@ -111,28 +110,28 @@ export function SettingsPage() {
             )}
           </>
         ) : (
-          <Typography.Text type="secondary">
-            当前为游客模式：不登录、不联网，数据只存在本机，不会产生任何上传。
-          </Typography.Text>
+          <Typography.Text type="secondary">本地模式（未登录，仅存本机）</Typography.Text>
         )}
-        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
-          同步内容只有听力曲线与派生参数，不含音频、不含逐次作答明细、不含设备标识。
-        </Typography.Paragraph>
       </Card>
 
       <Card bordered={false} title="关于">
         <Descriptions size="small" column={2}>
           <Descriptions.Item label="版本">v0.1.0</Descriptions.Item>
           <Descriptions.Item label="运行形态">
-            <Tag color="default">浏览器预览</Tag>
+            <Tag color={desktopShell ? 'green' : 'default'}>
+              {desktopShell ? '桌面版' : '浏览器预览'}
+            </Tag>
           </Descriptions.Item>
-          <Descriptions.Item label="本地存储">localStorage（桌面版将换为 SQLite）</Descriptions.Item>
-          <Descriptions.Item label="音频处理">Web Audio（浏览器内）</Descriptions.Item>
+          <Descriptions.Item label="本地存储">
+            {desktopShell ? 'SQLite' : 'localStorage'}
+          </Descriptions.Item>
+          <Descriptions.Item label="音频处理">
+            {desktopShell ? 'Rust 引擎' : '浏览器 Web Audio'}
+          </Descriptions.Item>
         </Descriptions>
-        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
-          本工具用于辅助聆听，测听结果不等同于医院纯音测听，不作为医疗诊断依据。
-          如出现耳鸣、耳痛或明显不适，请立即停止使用并咨询听力专业人员。
-        </Typography.Paragraph>
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 12, fontSize: 12 }}>
+          仅作辅助聆听参考，不作为医疗诊断依据。
+        </Typography.Text>
       </Card>
     </Space>
   );

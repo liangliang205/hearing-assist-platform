@@ -2,11 +2,7 @@
  * 声音增强方案。
  *
  * 方案一（gain）：按听力曲线做增益补偿，已实现。
- * 方案二（frequencyLowering）：把听不到的高频搬移到可听的中频区，属 v0.2，
- *   当前只提供参数规划与接口占位，不参与实际处理。
- *
- * 两套方案最终都要落到同一个处理链接口上（见桌面端 `createProcessor`），
- * 这样切换方案时，试听、文件导出、未来的系统级处理都不用改调用方。
+ * 方案二由桌面 Rust 内核渲染，浏览器仅支持增益补偿。
  */
 
 import type { FrequencyThreshold } from './audiogram';
@@ -40,7 +36,7 @@ export const PROCESSING_SCHEMES: readonly SchemeCapability[] = [
     summary: '把高频能量搬移到你还听得见的中频区，保留信息而不是单纯放大。',
     suitableFor: '高频损失严重、放大也听不到辅音的情况',
     available: true,
-    plannedNote: '由桌面引擎执行（STFT 搬移）；浏览器试听仍按方案一处理。',
+    plannedNote: '桌面版支持系统、试听和导出。浏览器仅支持方案一。',
   },
 ] as const;
 
@@ -105,6 +101,98 @@ export function planFrequencyLowering(audiogram: FrequencyThreshold[]): Frequenc
     fmin,
     fmax: 8000,
     reason,
-    note: '搬移量由桌面引擎按半带宽推导；浏览器试听仍按方案一处理，两个方案互斥。',
+    note: '搬移量由桌面引擎按半带宽推导；浏览器不支持此方案，两个方案互斥。',
   };
+}
+
+/** 旧版半带宽规则必须让整个副本都落在正频率范围，实际格点仍由 Rust 校验。 */
+export function canShiftFullBand(plan: FrequencyLoweringPlan): boolean {
+  const width = plan.fmax - plan.fmin;
+  const shift = plan.shiftHz ?? width / 2;
+  return width >= 200 && shift >= 50 && plan.fmin > shift;
+}
+
+/**
+ * 方案一（增益补偿）听感舒适度档位。
+ *
+ * 对应 3 频段 WDRC（600 / 1800 Hz LR4 分频）+ 5 ms 真峰值前瞻限幅的两套参数：
+ * - balanced（均衡清晰 · 推荐，研究报告 M3）：轻声高频补偿充分，中大声平滑收敛；
+ * - gentle（柔和舒适，研究报告 M4）：高频上限更温和，减少齿音刺激，适合长时间聆听。
+ */
+export type GainComfortPreset = 'balanced' | 'gentle';
+
+export const DEFAULT_GAIN_COMFORT: GainComfortPreset = 'balanced';
+
+export interface WdrcBandParams {
+  /** 轻声段最大补偿上限（dB） */
+  maxSoftGainDb: number;
+  /** 压缩拐点（dBFS） */
+  thresholdDb: number;
+  /** 压缩比（> 1） */
+  ratio: number;
+  /** 起音时间（ms） */
+  attackMs: number;
+  /** 释放时间（ms） */
+  releaseMs: number;
+}
+
+export interface GainComfortOption {
+  key: GainComfortPreset;
+  label: string;
+  shortLabel: string;
+  summary: string;
+  suitableFor: string;
+  crossoverHz: readonly [number, number];
+  kneeDb: number;
+  limiterCeilingDb: number;
+  lookaheadMs: number;
+  bands: {
+    low: WdrcBandParams;
+    mid: WdrcBandParams;
+    high: WdrcBandParams;
+  };
+}
+
+export const GAIN_COMFORT_PRESETS: readonly GainComfortOption[] = [
+  {
+    key: 'balanced',
+    label: '均衡清晰（推荐）',
+    shortLabel: '均衡清晰',
+    summary: '3 频段动态压缩 + 5 ms 前瞻防爆音，轻声辅音清晰，大声自动收敛不削波。',
+    suitableFor: '日常看视频、开会、听人声，兼顾高频清晰度与耐听度',
+    crossoverHz: [600, 1800],
+    kneeDb: 6,
+    limiterCeilingDb: -1.0,
+    lookaheadMs: 5.0,
+    bands: {
+      low: { maxSoftGainDb: 12, thresholdDb: -35, ratio: 1.35, attackMs: 10, releaseMs: 120 },
+      mid: { maxSoftGainDb: 16, thresholdDb: -38, ratio: 1.75, attackMs: 8, releaseMs: 90 },
+      high: { maxSoftGainDb: 26, thresholdDb: -44, ratio: 2.8, attackMs: 4, releaseMs: 60 },
+    },
+  },
+  {
+    key: 'gentle',
+    label: '柔和舒适',
+    shortLabel: '柔和舒适',
+    summary: '高频补偿上限更温和、齿音压限更早介入，听感柔和不发尖。',
+    suitableFor: '对齿音/尖锐人声敏感、或需要长时间连续佩戴聆听',
+    crossoverHz: [600, 1800],
+    kneeDb: 6,
+    limiterCeilingDb: -1.0,
+    lookaheadMs: 5.0,
+    bands: {
+      low: { maxSoftGainDb: 12, thresholdDb: -35, ratio: 1.35, attackMs: 10, releaseMs: 120 },
+      mid: { maxSoftGainDb: 16, thresholdDb: -38, ratio: 1.8, attackMs: 8, releaseMs: 90 },
+      high: { maxSoftGainDb: 19, thresholdDb: -45, ratio: 3.0, attackMs: 4, releaseMs: 60 },
+    },
+  },
+] as const;
+
+export function isGainComfortPreset(value: unknown): value is GainComfortPreset {
+  return value === 'balanced' || value === 'gentle';
+}
+
+export function getGainComfortPreset(key?: GainComfortPreset | null): GainComfortOption {
+  const target = isGainComfortPreset(key) ? key : DEFAULT_GAIN_COMFORT;
+  return GAIN_COMFORT_PRESETS.find((item) => item.key === target) ?? GAIN_COMFORT_PRESETS[0];
 }

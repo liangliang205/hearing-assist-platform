@@ -14,6 +14,10 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    watch: {
+      // 避免 Windows 上 src-tauri 编译产物触发 chokidar EBUSY 崩溃
+      ignored: ['**/src-tauri/**'],
+    },
     proxy: {
       // 仅联机功能（账号同步 / 深度分析）需要服务端，离线功能不走这里
       '/api': 'http://localhost:3000',

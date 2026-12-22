@@ -54,8 +54,8 @@ rust/hearlink-audio/         音频引擎（cpal + 自研 DSP + 设备接管）
 
 native/hearlink-apo/         自研 APO 原型（已放弃，见交接文档 §2.2）
 samples/                     补偿配置样例（桌面端与服务端的共同契约）
-scripts/                     smoke.mjs、build-sidecar.mjs、verify-*.mjs
-docs/                        需求文档 v2.0、新会话交接说明、截图、研究资料
+scripts/                     smoke.mjs、build-sidecar.mjs、verify-*.mjs、analyze-gain-distortion.py
+docs/                        文档中心（详见 docs/README.md：design/ 设计、reports/ 量化报告、screenshots/）
 ```
 
 ---
@@ -84,12 +84,13 @@ pnpm dev            # http://localhost:5173
 
 ```powershell
 pnpm install
-pnpm sidecar        # 构建 Rust 引擎并复制成 Tauri sidecar（改了引擎后要重跑）
-pnpm tauri:dev      # 开发模式启动桌面端
+pnpm sidecar        # 构建 Rust 音频引擎并复制到 src-tauri/binaries/（注意：它是 CLI sidecar，不是桌面界面程序，直接双击会打印用法后退出）
+pnpm tauri:dev      # 开发模式启动桌面端（含界面）
 
-# 打安装包（NSIS）
+# 打正式安装包（NSIS）与桌面端主程序
 pnpm tauri:build
-# 产物：apps/desktop/src-tauri/target/release/bundle/nsis/HearLink_0.1.0_x64-setup.exe
+# 桌面主程序：apps/desktop/src-tauri/target/release/hearlink-desktop.exe
+# 安装包产物：apps/desktop/src-tauri/target/release/bundle/nsis/HearLink_0.1.0_x64-setup.exe
 ```
 
 开启方式：**「声音增强」页顶部的一键开关**、**托盘菜单**、启动参数 `--engine-autostart`。
@@ -234,6 +235,14 @@ STFT 频率重映射（1024 点、sqrt-Hann、50% 重叠）、设备枚举与接
 引擎里 `Pipeline` 只执行其中一条；`bypass: true` 时整条链直通（原音对比）。桌面端「原音/增强」开关
 就是切这个字段，热更新 1 秒内生效。
 
+### 6.1.1 桌面试听和导出（频谱重映射第一阶段）
+
+- 运行 `pnpm sidecar` 构建匹配版本的引擎，再运行 `pnpm tauri:dev`。进入「声音增强」选择方案二。浏览器只提供方案一。
+- 若旧规则算出的频段无法完整下移，页面会阻止应用。可手动选择「使用实验基线」试验 4–8 kHz 下移约 2 kHz。该设置未做个人标定。系统接管期间，切换方案会更新整机输出，实际输出以回调回执为准。
+- 系统关闭时，原音和 Rust 离线处理结果对齐起播。开启时，播放器只送原始素材，交给系统引擎处理。热更新仍会重建处理链，切换可能有瞬态。
+- 批量导出始终使用加入队列时的增强方案。单声道复制到双耳，多于两个声道会报错。输出为双声道 16-bit WAV，采样率跟随解码上下文。Rust 每次最多接收 65536 帧，末尾补零并裁掉算法延迟，输出长度与解码帧数一致。WebView 仍需要将整段音频解码到内存。
+- `pnpm test:rust` 验证滤波、频移、热替换、异常输入和实时模拟与离线结果。构建 sidecar 后运行 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` 和 `node apps/desktop/tests/render-smoke.mjs`。后者在 127.0.0.1:5189 启动临时 Vite 和独立隐藏 WebView2，验证真实 IPC、WAV、取消及 EQ，不接管声卡。
+
 ### 6.2 听力与补偿口径
 
 - **测听**：标准 6 点 / 精细 9 点，单耳独立会话；按临床顺序从 1000 Hz 起测，再测高频、最后测低频。
@@ -310,8 +319,11 @@ STFT 频率重映射（1024 点、sqrt-Hann、50% 重叠）、设备枚举与接
 | v0.4 | 账号同步、隐私同意、深度分析（服务端 LLM） | 接口已就绪 |
 | v1.0 | 自动更新、安装包签名、跨机迁移、视频字幕（whisper-rs） | 未开始 |
 
-详细需求与选型论证见 [项目需求文档 v2.0](<docs/项目需求文档_v2.0_桌面端优先.md>)，
-当前进度与踩坑记录见 [新会话交接说明](docs/新会话交接说明.md)。
+完整文档目录见 [docs/README.md](docs/README.md)：
+- 需求总览：[项目需求文档 v2.0](<docs/design/项目需求文档_v2.0_桌面端优先.md>)
+- 方案一（3 频段 WDRC 与舒适度档位）：[设计文档](<docs/design/方案一_三频段WDRC与舒适度档位设计.md>) / [失真与爆音量研报告](<docs/reports/增益补偿失真与爆音_量化研究报告.md>)
+- 方案二（频谱重映射）：[调研与设计](<docs/design/频谱重映射_调研与设计.md>) / [后续阶段验证](<docs/reports/频谱重映射_后续阶段验证.md>)
+- 历史踩坑与交接：[新会话交接说明](docs/新会话交接说明.md)
 
 ---
 

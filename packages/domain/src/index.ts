@@ -16,7 +16,9 @@ export * from './description';
 export * from './frequencies';
 export * from './hearingTest';
 export * from './merge';
+export * from './profileImport';
 export * from './schemes';
+export * from './remap';
 
 import type { RawHearingResult } from './audiogram';
 

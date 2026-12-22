@@ -12,12 +12,9 @@
 //!
 //! 目标：验证方案二（VB-CABLE + Rust）的可行性与延迟。
 
-mod biquad;
+use hearlink_audio::{biquad, hotswap, lowering, profile};
 mod com;
 mod endpoints;
-mod hotswap;
-mod lowering;
-mod profile;
 mod route;
 mod routing;
 
@@ -715,6 +712,7 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         Err(err) => println!("提示：{err}"),
     }
 
+    let initial = hotswap::fingerprint(Path::new(&profile_path));
     let config = CompensationConfig::load(Path::new(&profile_path))?;
     if !config.has_ear(true) && !config.has_ear(false) {
         return Err("配置里左右耳都没有参数".into());
@@ -753,6 +751,7 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         if seconds == 0 { "直到 Ctrl+C".to_string() } else { format!("{seconds} 秒") }
     );
 
+    let mut processor = Some(lowering::Pipeline::try_new(&config, sample_rate as f32)?);
     // 从这里开始，任何提前返回（?）都会经 Drop 还原设备
     let mut takeover = match &takeover_target {
         None => None,
@@ -761,7 +760,6 @@ fn cmd_run(args: &Args) -> Result<(), String> {
 
     // 音频回调持有当前处理链；热更新时经无锁队列换掉它
     let hot = HotSwap::new();
-    let mut processor = Some(hotswap::build_processor(&config, sample_rate as f32));
 
     // 两个方案互斥：只跑用户选的那一个；原音对比时整条链直通
     let bypass = processor
@@ -788,11 +786,10 @@ fn cmd_run(args: &Args) -> Result<(), String> {
             ),
             (true, None) => println!("处理方案：频率重映射（增益补偿不叠加）"),
             (false, _) => println!(
-                "处理方案：增益补偿 —— 左耳 {} 段 / 右耳 {} 段（前置增益 L{:+.1} dB / R{:+.1} dB）",
+                "处理方案：增益补偿（{} · 3 频段 WDRC + 5 ms 前瞻限幅）—— 左耳 {} 段 / 右耳 {} 段",
+                config.gain_comfort.label(),
                 config.bands_for(true).len(),
                 config.bands_for(false).len(),
-                config.pre_gain_for(true),
-                config.pre_gain_for(false)
             ),
         }
     }
@@ -832,6 +829,10 @@ fn cmd_run(args: &Args) -> Result<(), String> {
 
     let out_queue = queue.clone();
     let out_stats = stats.clone();
+    // 回调只发布小型快照，文件写入交给统计线程。
+    let applied = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+    let reports = applied.clone();
+    let mut report_due = true;
     let out_hot = hot.clone();
     let output_stream = output_device
         .build_output_stream(
@@ -843,6 +844,13 @@ fn cmd_run(args: &Args) -> Result<(), String> {
                 // 实时线程里只 pop + 替换，不加锁、不分配
                 if out_hot.poll(&mut processor) {
                     out_stats.profile_swaps.fetch_add(1, Ordering::Relaxed);
+                    report_due = true;
+                }
+                if report_due {
+                    if let Some(p) = &processor {
+                        reports.force_push(p.plan);
+                        report_due = false;
+                    }
                 }
 
                 for frame in 0..frames {
@@ -912,7 +920,9 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         let path = PathBuf::from(&profile_path);
         println!("监听配置变化：{}（{:.0} ms 轮询）", path.display(), hotswap::POLL_INTERVAL.as_millis());
         Some(std::thread::spawn(move || {
-            hotswap::Watcher::new(path, sample_rate as f32, hot).run(stop)
+            let mut watcher = hotswap::Watcher::new(path, sample_rate as f32, hot);
+            watcher.initial = initial;
+            watcher.run(stop)
         }))
     };
 
@@ -920,6 +930,7 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         println!("停止标记：{}（文件出现即正常退出并还原设备）", path.display());
     }
 
+    let status_file = args.value("status-file").map(PathBuf::from);
     let printer = {
         let stats = stats.clone();
         let queue = queue.clone();
@@ -929,6 +940,15 @@ fn cmd_run(args: &Args) -> Result<(), String> {
                 std::thread::sleep(Duration::from_secs(1));
                 if stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if let (Some(path), Some(plan)) = (&status_file, applied.pop()) {
+                    let snapshot = serde_json::json!({"pid": std::process::id(), "plan": plan});
+                    let tmp = path.with_extension("tmp");
+                    if let Err(err) = std::fs::write(&tmp, snapshot.to_string())
+                        .and_then(|_| std::fs::rename(&tmp, path)) {
+                        eprintln!("写入引擎状态失败：{err}");
+                        let _ = applied.push(plan);
+                    }
                 }
                 let buffered_frames = queue.len() / 2;
                 let latency_ms = buffered_frames as f32 * 1000.0 / sample_rate as f32;

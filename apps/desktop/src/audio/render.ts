@@ -1,40 +1,29 @@
-import type { CompensationConfig, ProcessingScheme } from '@hearlink/domain';
-import { createProcessor } from './enhancementChain';
+import { getGainComfortPreset, type CompensationConfig, type ProcessingScheme } from '@hearlink/domain';
+import { renderWdrcBuffer } from './wdrc';
+import { describePlan, isDesktopShell } from '../desktop/systemEngine';
+import { renderNative } from '../desktop/render';
 
-/**
- * 离线渲染：把整段音频按双耳参数处理后返回新的 AudioBuffer。
- * 与试听走同一套处理链，保证「听到的」和「导出的」一致。
- */
+/** 试听和导出共用配置快照。原音开关仅影响播放。 */
 export async function renderEnhancedBuffer(
   buffer: AudioBuffer,
   config: CompensationConfig,
   scheme: ProcessingScheme = 'gain',
-): Promise<AudioBuffer> {
-  const context = new OfflineAudioContext(2, buffer.length, buffer.sampleRate);
-  const stereo = createProcessor(scheme, context, config);
-
-  const source = context.createBufferSource();
-  source.buffer = buffer;
-
-  const merger = context.createChannelMerger(2);
-  if (buffer.numberOfChannels >= 2) {
-    const splitter = context.createChannelSplitter(2);
-    source.connect(splitter);
-    splitter.connect(stereo.chains.LEFT.input, 0, 0);
-    splitter.connect(stereo.chains.RIGHT.input, 1, 0);
-  } else {
-    source.connect(stereo.chains.LEFT.input);
-    source.connect(stereo.chains.RIGHT.input);
+  signal?: AbortSignal,
+): Promise<{ buffer: AudioBuffer; description: string }> {
+  signal?.throwIfAborted();
+  if (buffer.numberOfChannels > 2) throw new Error('暂仅支持单声道和立体声音频');
+  if (isDesktopShell()) {
+    if (config.frequencyLowering.enabled !== (scheme === 'frequencyLowering')) {
+      throw new Error('所选方案和音频配置不一致');
+    }
+    const result = await renderNative(buffer, config, signal);
+    return { buffer: result.buffer, description: describePlan(result.plan) };
   }
-
-  stereo.chains.LEFT.output.connect(merger, 0, 0);
-  stereo.chains.RIGHT.output.connect(merger, 0, 1);
-  merger.connect(context.destination);
-
-  source.start();
-  const rendered = await context.startRendering();
-  stereo.dispose();
-  return rendered;
+  if (scheme !== 'gain') throw new Error('频率重映射需要桌面版');
+  const rendered = renderWdrcBuffer(buffer, config);
+  signal?.throwIfAborted();
+  const comfort = getGainComfortPreset(config.gainComfort);
+  return { buffer: rendered, description: `浏览器增益补偿 · ${comfort.shortLabel}` };
 }
 
 /** 把 AudioBuffer 编码为 16-bit PCM WAV。 */
@@ -98,6 +87,7 @@ export interface ProcessedFile {
   name: string;
   blob: Blob;
   durationSeconds: number;
+  description: string;
 }
 
 /** 读取本地音频文件 → 双耳处理 → 输出 WAV。 */
@@ -105,15 +95,22 @@ export async function processAudioFile(
   file: File,
   config: CompensationConfig,
   scheme: ProcessingScheme = 'gain',
+  signal?: AbortSignal,
 ): Promise<ProcessedFile> {
+  signal?.throwIfAborted();
   const arrayBuffer = await file.arrayBuffer();
   const decodeContext = new AudioContext();
   try {
     const decoded = await decodeContext.decodeAudioData(arrayBuffer);
-    const rendered = await renderEnhancedBuffer(decoded, config, scheme);
+    const { buffer, description } = await renderEnhancedBuffer(decoded, config, scheme, signal);
+    const suffix =
+      scheme === 'gain'
+        ? `增益补偿-${getGainComfortPreset(config.gainComfort).shortLabel}`
+        : '频率重映射';
     return {
-      name: `${file.name.replace(/\.[^.]+$/, '')}-增强.wav`,
-      blob: encodeWav(rendered),
+      name: `${file.name.replace(/\.[^.]+$/, '')}-${suffix}.wav`,
+      blob: encodeWav(buffer),
+      description,
       durationSeconds: decoded.duration,
     };
   } finally {
