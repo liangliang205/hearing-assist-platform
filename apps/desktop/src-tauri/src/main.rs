@@ -18,13 +18,180 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+/// 与 `tauri.conf.json` 中主窗口标题保持一致，用于单实例重复启动时唤起已有窗口。
+const MAIN_WINDOW_TITLE: &str = "HearLink · 听力辅助平台";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\HearLinkDesktopSingleton";
 
 /// VB-CABLE 的捕获端：所有应用的声音先流到这里。
 const CAPTURE_DEVICE: &str = "CABLE Output";
 /// 接管目标：把系统默认播放设备切到它。
 const TAKEOVER_DEVICE: &str = "CABLE Input";
+
+fn is_hearlink_audio_exe_name(path: &str) -> bool {
+    let file_name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    file_name == "hearlink-audio.exe"
+        || file_name == "hearlink-audio-x86_64-pc-windows-msvc.exe"
+}
+
+fn parse_pid_from_json(bytes: &[u8], require_pending: bool) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if require_pending && value["pending"].as_bool() != Some(true) {
+        return None;
+    }
+    let pid = value["pid"].as_u64()?;
+    u32::try_from(pid).ok().filter(|&id| id > 0)
+}
+
+#[cfg(windows)]
+mod win_proc {
+    use super::is_hearlink_audio_exe_name;
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    fn to_wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct SingleInstanceGuard(*mut c_void);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// 获取全局单实例互斥量；返回 `None` 表示已有 HearLink 桌面端在运行。
+    pub fn acquire_single_instance(name: &str) -> Option<SingleInstanceGuard> {
+        let wide = to_wide(name);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return Some(SingleInstanceGuard(std::ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+
+    /// 把隐藏在托盘或最小化的已有主窗口重新显示并置顶。
+    pub fn wake_existing_window(title: &str) {
+        let wide = to_wide(title);
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// 校验指定 PID 是否存活且确为 `hearlink-audio` 可执行文件（防止 PID 复用误判）。
+    pub fn is_hearlink_audio_process(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+            let matches = if alive {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                    let image = String::from_utf16_lossy(&buf[..len as usize]);
+                    is_hearlink_audio_exe_name(&image)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            CloseHandle(handle);
+            matches
+        }
+    }
+
+    pub fn terminate_process(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(handle, 1) != 0;
+            CloseHandle(handle);
+            ok
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_proc {
+    pub struct SingleInstanceGuard;
+    pub fn acquire_single_instance(_name: &str) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+    pub fn wake_existing_window(_title: &str) {}
+    pub fn is_hearlink_audio_process(_pid: u32) -> bool {
+        false
+    }
+    pub fn terminate_process(_pid: u32) -> bool {
+        false
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +275,26 @@ fn engine_binary() -> Result<PathBuf, String> {
 
 // ---------------------------------------------------------------- 引擎控制
 
+/// 检查是否存在脱离桌面端残留运行的 `hearlink-audio` 引擎进程。
+/// 桌面端意外退出后重新启动时，通过状态文件找回并接管它，避免用户既看不到托盘也关不掉引擎。
+fn detect_external_engine_pid() -> Option<u32> {
+    let candidates = [
+        (app_dir().join("applied.json"), false),
+        (app_dir().join("routing.json"), true),
+    ];
+    for (path, require_pending) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(pid) = parse_pid_from_json(&bytes, require_pending) {
+            if win_proc::is_hearlink_audio_process(pid) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
 fn status_snapshot(handle: &EngineHandle) -> EngineStatus {
     let mut guard = handle.child.lock().unwrap();
     let mut running = false;
@@ -124,6 +311,14 @@ fn status_snapshot(handle: &EngineHandle) -> EngineStatus {
     }
     if stale {
         *guard = None;
+    }
+    drop(guard);
+
+    if !running {
+        if let Some(external_pid) = detect_external_engine_pid() {
+            running = true;
+            pid = Some(external_pid);
+        }
     }
 
     EngineStatus {
@@ -280,13 +475,14 @@ fn start_engine(
 
     *handle.child.lock().unwrap() = Some(child);
     let status = status_snapshot(handle);
+    sync_tray(app, &status);
     let _ = app.emit("engine-status", &status);
     Ok(status)
 }
 
 fn stop_engine(handle: &EngineHandle, app: Option<&AppHandle>) -> EngineStatus {
-    let mut guard = handle.child.lock().unwrap();
-    if let Some(mut child) = guard.take() {
+    let owned_child = handle.child.lock().unwrap().take();
+    if let Some(mut child) = owned_child {
         // 写停止标记让引擎自己收尾（正常退出路径会还原默认设备）
         let _ = std::fs::write(stop_flag_path(), b"stop");
 
@@ -310,11 +506,26 @@ fn stop_engine(handle: &EngineHandle, app: Option<&AppHandle>) -> EngineStatus {
             run_restore();
         }
         let _ = std::fs::remove_file(stop_flag_path());
+    } else if let Some(external_pid) = detect_external_engine_pid() {
+        // 接管残留运行的引擎：同样先写 engine.stop 让其体面退出并还原默认设备
+        let _ = std::fs::write(stop_flag_path(), b"stop");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !win_proc::is_hearlink_audio_process(external_pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if win_proc::is_hearlink_audio_process(external_pid) {
+            let _ = win_proc::terminate_process(external_pid);
+            run_restore();
+        }
+        let _ = std::fs::remove_file(stop_flag_path());
     }
-    drop(guard);
 
     let status = status_snapshot(handle);
     if let Some(app) = app {
+        sync_tray(app, &status);
         let _ = app.emit("engine-status", &status);
     }
     status
@@ -323,8 +534,10 @@ fn stop_engine(handle: &EngineHandle, app: Option<&AppHandle>) -> EngineStatus {
 // ---------------------------------------------------------------- 命令
 
 #[tauri::command]
-fn system_engine_status(state: State<'_, EngineHandle>) -> EngineStatus {
-    status_snapshot(&state)
+fn system_engine_status(app: AppHandle, state: State<'_, EngineHandle>) -> EngineStatus {
+    let status = status_snapshot(&state);
+    sync_tray(&app, &status);
+    status
 }
 
 #[tauri::command]
@@ -482,20 +695,69 @@ fn sqlite_query(
 
 // ---------------------------------------------------------------- 托盘
 
+struct TrayControls {
+    status_item: MenuItem<tauri::Wry>,
+    start_item: MenuItem<tauri::Wry>,
+    stop_item: MenuItem<tauri::Wry>,
+    last_running: Mutex<Option<bool>>,
+}
+
+fn sync_tray(app: &AppHandle, status: &EngineStatus) {
+    let Some(controls) = app.try_state::<TrayControls>() else {
+        return;
+    };
+    let mut last = controls.last_running.lock().unwrap();
+    if *last == Some(status.running) {
+        return;
+    }
+    *last = Some(status.running);
+    drop(last);
+
+    let status_text = if status.running {
+        "状态：系统级增强运行中"
+    } else {
+        "状态：待机中"
+    };
+    let tooltip = if status.running {
+        "HearLink · 系统级增强运行中"
+    } else {
+        "HearLink · 待机中"
+    };
+    let _ = controls.status_item.set_text(status_text);
+    let _ = controls.start_item.set_enabled(!status.running);
+    let _ = controls.stop_item.set_enabled(status.running);
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let status_item = MenuItem::with_id(app, "status", "状态：待机中", false, None::<&str>)?;
     let start = MenuItem::with_id(app, "engine_start", "开启系统级增强", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "engine_stop", "关闭系统级增强", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "engine_stop", "关闭系统级增强", false, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 HearLink", true, None::<&str>)?;
     let sep_a = PredefinedMenuItem::separator(app)?;
     let sep_b = PredefinedMenuItem::separator(app)?;
 
-    let menu = Menu::with_items(app, &[&show, &sep_a, &start, &stop, &sep_b, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &status_item, &sep_a, &start, &stop, &sep_b, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("HearLink · 听力辅助")
+        .tooltip("HearLink · 待机中")
         .menu(&menu)
         .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => focus_main_window(tray.app_handle()),
+            _ => {}
+        })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => focus_main_window(app),
             "engine_start" => {
@@ -521,10 +783,22 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
+
+    app.manage(TrayControls {
+        status_item,
+        start_item: start,
+        stop_item: stop,
+        last_running: Mutex::new(None),
+    });
     Ok(())
 }
 
 fn main() {
+    let Some(_instance_guard) = win_proc::acquire_single_instance(SINGLE_INSTANCE_MUTEX) else {
+        win_proc::wake_existing_window(MAIN_WINDOW_TITLE);
+        return;
+    };
+
     tauri::Builder::default()
         .manage(EngineHandle::new())
         .manage(render::Jobs::default())
@@ -545,9 +819,12 @@ fn main() {
             app.manage(db);
             build_tray(app.handle())?;
 
+            let handle = app.state::<EngineHandle>();
+            let initial = status_snapshot(&handle);
+            sync_tray(app.handle(), &initial);
+
             // 开机自启/无界面验证：带 --engine-autostart 时直接按已保存的配置开引擎
             if std::env::args().any(|arg| arg == "--engine-autostart") {
-                let handle = app.state::<EngineHandle>();
                 if let Err(err) = start_engine(app.handle(), &handle, None) {
                     eprintln!("自启系统级增强失败：{err}");
                 }
@@ -555,11 +832,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 关窗口 = 退出程序，退出前先把引擎停掉并还原默认设备；
-            // 想常驻时用最小化即可，托盘菜单随时可以开关系统级增强。
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                let handle = window.state::<EngineHandle>();
-                let _ = stop_engine(&handle, Some(window.app_handle()));
+            // 点击窗口关闭按钮默认隐藏到系统托盘常驻，不中断系统级增强；
+            // 真正退出并还原默认设备由托盘菜单「退出 HearLink」触发。
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .build(tauri::generate_context!())
@@ -647,5 +924,31 @@ mod db_tests {
             &[json!("nested"), json!({ "a": 1 })],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn hearlink_audio_exe_name_matches_expected_binaries() {
+        assert!(is_hearlink_audio_exe_name(
+            r"D:\orca\hearing-assist-platform\apps\desktop\src-tauri\target\debug\hearlink-audio.exe"
+        ));
+        assert!(is_hearlink_audio_exe_name(
+            r"C:\Program Files\HearLink\HEARLINK-AUDIO-X86_64-PC-WINDOWS-MSVC.EXE"
+        ));
+        assert!(!is_hearlink_audio_exe_name(r"C:\Windows\System32\notepad.exe"));
+    }
+
+    #[test]
+    fn parse_pid_from_json_respects_pending_flag() {
+        let applied = br#"{"pid":16976,"plan":{}}"#;
+        assert_eq!(parse_pid_from_json(applied, false), Some(16976));
+
+        let routing_pending = br#"{"pending":true,"pid":16976}"#;
+        assert_eq!(parse_pid_from_json(routing_pending, true), Some(16976));
+
+        let routing_done = br#"{"pending":false,"pid":16976}"#;
+        assert_eq!(parse_pid_from_json(routing_done, true), None);
+
+        assert_eq!(parse_pid_from_json(br#"{"pid":0}"#, false), None);
+        assert_eq!(parse_pid_from_json(b"not-json", false), None);
     }
 }
